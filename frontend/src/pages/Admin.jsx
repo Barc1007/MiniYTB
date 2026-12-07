@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
-import { Check, Clapperboard, CreditCard, Eye, Lock, LockOpen, ShieldCheck, Trash2, Users, X } from 'lucide-react';
+import { Check, Clapperboard, CreditCard, Eye, Lock, LockOpen, Pencil, Plus, RotateCcw, ShieldCheck, Trash2, Users, X } from 'lucide-react';
 import clsx from 'clsx';
 import { useAuth } from '../context/AuthContext';
-import { API_URL, del, errorMessage, get, put } from '../lib/api';
+import { API_URL, del, errorMessage, get, post, put } from '../lib/api';
 import { useFetch, usePaged } from '../lib/useFetch';
 import { bytes, compact, dateOnly, dateTime, duration, money, number } from '../lib/format';
 import VideoPlayer from '../components/VideoPlayer';
@@ -251,20 +251,137 @@ export function AdminUsers() {
   );
 }
 
+const EMPTY_PLAN = { id: '', name: '', amount: 49000, days: 30, features: '', badge: '', sortOrder: 0, isActive: true };
+
 export function AdminPayments() {
   const [status, setStatus] = useState('');
   const { data, loading, error, reload } = useFetch(() => get('/admin/payments', { status: status || undefined, limit: 50 }), [status]);
+  const plansRes = useFetch(() => get('/admin/payments/plans'), []);
+  const [planModal, setPlanModal] = useState(null); // null | { mode: 'create' | 'edit', form }
+  const [refundModal, setRefundModal] = useState(null); // null | { order, reason }
+  const [busy, setBusy] = useState(false);
+
   if (loading && !data) return <PageLoader />;
   if (error) return <ErrorBox message={error} onRetry={reload} />;
   const { stats, items } = data;
+  const plans = plansRes.data?.items || [];
+
+  const openCreate = () => setPlanModal({ mode: 'create', form: { ...EMPTY_PLAN } });
+  const openEdit = (p) => setPlanModal({
+    mode: 'edit',
+    form: { ...p, features: (p.features || []).join('\n') },
+  });
+
+  const savePlan = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const { form, mode } = planModal;
+      const payload = {
+        id: form.id,
+        name: form.name,
+        amount: Number(form.amount),
+        days: Number(form.days),
+        features: form.features.split('\n').map((s) => s.trim()).filter(Boolean),
+        badge: form.badge,
+        sortOrder: Number(form.sortOrder) || 0,
+        isActive: form.isActive,
+      };
+      if (mode === 'create') await post('/admin/payments/plans', payload);
+      else await put(`/admin/payments/plans/${form.id}`, payload);
+      toast.success(mode === 'create' ? 'Đã tạo gói mới' : 'Đã cập nhật gói');
+      setPlanModal(null);
+      plansRes.reload();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const togglePlan = async (p) => {
+    try {
+      await put(`/admin/payments/plans/${p.id}`, { isActive: !p.isActive });
+      toast.success(p.isActive ? 'Đã ẩn gói' : 'Đã hiện gói');
+      plansRes.reload();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+
+  const removePlan = async (p) => {
+    if (!window.confirm(`Xoá gói "${p.name}"?`)) return;
+    try {
+      await del(`/admin/payments/plans/${p.id}`);
+      toast.success('Đã xoá gói');
+      plansRes.reload();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    }
+  };
+
+  const confirmRefund = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await post(`/admin/payments/orders/${refundModal.order.id}/refund`, { reason: refundModal.reason });
+      toast.success('Đã hoàn tiền đơn hàng');
+      setRefundModal(null);
+      reload();
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-7xl space-y-6">
       <PageTitle icon={CreditCard} title="Thanh toán" />
       <div className="grid gap-4 sm:grid-cols-3">
         <Tile label="Tổng doanh thu" value={money(stats.revenue)} hint={`${number(stats.paidOrders)} đơn đã thanh toán`} />
         <Tile label="Gói Premium đang chạy" value={number(stats.activeSubscriptions)} />
-        <Tile label="Đơn thất bại / huỷ" value={number((stats.byStatus.failed || 0) + (stats.byStatus.cancelled || 0))} hint={`${number(stats.byStatus.pending || 0)} đang chờ`} />
+        <Tile label="Đơn thất bại / huỷ / hoàn" value={number((stats.byStatus.failed || 0) + (stats.byStatus.cancelled || 0) + (stats.byStatus.refunded || 0))} hint={`${number(stats.byStatus.pending || 0)} đang chờ`} />
       </div>
+
+      <section>
+        <div className="mb-2 flex items-center justify-between">
+          <h2 className="font-semibold">Quản lý gói Premium</h2>
+          <button type="button" className="btn-primary text-xs" onClick={openCreate}><Plus className="h-4 w-4" /> Thêm gói</button>
+        </div>
+        <div className="card overflow-x-auto">
+          <table className="w-full min-w-[650px] text-sm">
+            <thead className="border-b border-surface-700 text-left text-xs uppercase text-slate-400">
+              <tr><th className="p-3">Mã gói</th><th className="p-3">Tên gói</th><th className="p-3 text-right">Giá</th><th className="p-3 text-right">Số ngày</th><th className="p-3">Trạng thái</th><th className="p-3 text-right">Hành động</th></tr>
+            </thead>
+            <tbody>
+              {plans.map((p) => (
+                <tr key={p.id} className="border-b border-surface-700/60 last:border-0">
+                  <td className="p-3 font-mono text-xs">{p.id}</td>
+                  <td className="p-3">
+                    {p.name}
+                    {p.badge && <span className="ml-2 rounded-full bg-amber-400/20 px-2 py-0.5 text-xs text-amber-300">{p.badge}</span>}
+                  </td>
+                  <td className="p-3 text-right">{money(p.amount)}</td>
+                  <td className="p-3 text-right">{p.days} ngày</td>
+                  <td className="p-3"><StatusBadge status={p.isActive ? 'public' : 'private'}>{p.isActive ? 'Đang bán' : 'Đang ẩn'}</StatusBadge></td>
+                  <td className="p-3">
+                    <div className="flex justify-end gap-1">
+                      <button type="button" className="btn-ghost p-1.5 text-xs" title="Sửa" onClick={() => openEdit(p)}><Pencil className="h-4 w-4" /></button>
+                      <button type="button" className="btn-ghost p-1.5 text-xs" title={p.isActive ? 'Ẩn gói' : 'Hiện gói'} onClick={() => togglePlan(p)}>
+                        {p.isActive ? <Lock className="h-4 w-4" /> : <LockOpen className="h-4 w-4" />}
+                      </button>
+                      <button type="button" className="btn-ghost p-1.5 text-xs text-red-400" title="Xoá" onClick={() => removePlan(p)}><Trash2 className="h-4 w-4" /></button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!plans.length && <p className="p-6 text-center text-slate-500">Chưa có gói nào.</p>}
+        </div>
+      </section>
+
       {stats.daily.length > 0 && (
         <section>
           <h2 className="mb-2 font-semibold">Doanh thu 30 ngày gần nhất</h2>
@@ -280,13 +397,13 @@ export function AdminPayments() {
         <div className="mb-2 flex items-center justify-between">
           <h2 className="font-semibold">Đơn hàng</h2>
           <select className="input w-auto" value={status} onChange={(e) => setStatus(e.target.value)}>
-            <option value="">Tất cả</option><option value="paid">Đã thanh toán</option><option value="pending">Đang chờ</option><option value="failed">Thất bại</option><option value="cancelled">Đã huỷ</option>
+            <option value="">Tất cả</option><option value="paid">Đã thanh toán</option><option value="pending">Đang chờ</option><option value="failed">Thất bại</option><option value="cancelled">Đã huỷ</option><option value="refunded">Đã hoàn tiền</option>
           </select>
         </div>
         <div className="card overflow-x-auto">
-          <table className="w-full min-w-[700px] text-sm">
+          <table className="w-full min-w-[780px] text-sm">
             <thead className="border-b border-surface-700 text-left text-xs uppercase text-slate-400">
-              <tr><th className="p-3">Mã</th><th className="p-3">Người dùng</th><th className="p-3">Gói</th><th className="p-3 text-right">Số tiền</th><th className="p-3">Cổng</th><th className="p-3">Trạng thái</th><th className="p-3">Thời gian</th></tr>
+              <tr><th className="p-3">Mã</th><th className="p-3">Người dùng</th><th className="p-3">Gói</th><th className="p-3 text-right">Số tiền</th><th className="p-3">Cổng</th><th className="p-3">Trạng thái</th><th className="p-3">Thời gian</th><th className="p-3 text-right">Hành động</th></tr>
             </thead>
             <tbody>
               {items.map((o) => (
@@ -298,6 +415,13 @@ export function AdminPayments() {
                   <td className="p-3 uppercase">{o.provider}</td>
                   <td className="p-3"><StatusBadge status={o.status} /></td>
                   <td className="p-3 text-slate-400">{dateTime(o.paidAt || o.createdAt)}</td>
+                  <td className="p-3 text-right">
+                    {o.status === 'paid' && (
+                      <button type="button" className="btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs text-purple-300" onClick={() => setRefundModal({ order: o, reason: '' })}>
+                        <RotateCcw className="h-3.5 w-3.5" /> Hoàn tiền
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -305,6 +429,67 @@ export function AdminPayments() {
           {!items.length && <p className="p-6 text-center text-slate-500">Chưa có đơn hàng.</p>}
         </div>
       </section>
+
+      <Modal open={!!planModal} onClose={() => setPlanModal(null)} title={planModal?.mode === 'create' ? 'Thêm gói Premium' : 'Chỉnh sửa gói Premium'}>
+        {planModal && (
+          <form onSubmit={savePlan} className="space-y-3 text-sm">
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Mã gói (slug)</label>
+              <input className="input" required disabled={planModal.mode === 'edit'} value={planModal.form.id} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, id: e.target.value } })} placeholder="vd: premium_quarter" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Tên hiển thị</label>
+              <input className="input" required value={planModal.form.name} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, name: e.target.value } })} placeholder="vd: Premium 3 tháng" />
+            </div>
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Giá (VND)</label>
+                <input type="number" min={1000} className="input" required value={planModal.form.amount} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, amount: e.target.value } })} />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Số ngày</label>
+                <input type="number" min={1} className="input" required value={planModal.form.days} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, days: e.target.value } })} />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Thứ tự</label>
+                <input type="number" className="input" value={planModal.form.sortOrder} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, sortOrder: e.target.value } })} />
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Nhãn nổi bật (tuỳ chọn)</label>
+              <input className="input" value={planModal.form.badge} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, badge: e.target.value } })} placeholder="vd: Tiết kiệm nhất" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Quyền lợi (mỗi dòng 1 mục)</label>
+              <textarea rows={3} className="input" value={planModal.form.features} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, features: e.target.value } })} />
+            </div>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={planModal.form.isActive} onChange={(e) => setPlanModal({ ...planModal, form: { ...planModal.form, isActive: e.target.checked } })} className="accent-brand-500" />
+              Hiển thị cho người dùng mua
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" className="btn-secondary" onClick={() => setPlanModal(null)}>Huỷ</button>
+              <button type="submit" className="btn-primary" disabled={busy}>Lưu</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal open={!!refundModal} onClose={() => setRefundModal(null)} title="Hoàn tiền đơn hàng">
+        {refundModal && (
+          <form onSubmit={confirmRefund} className="space-y-4 text-sm">
+            <p className="text-slate-300">Hoàn tiền đơn <span className="font-mono">{refundModal.order.id.slice(-8)}</span> ({money(refundModal.order.amount)}) của <b>{refundModal.order.userName}</b>? Thời hạn Premium tương ứng sẽ được trừ/thu hồi.</p>
+            <div>
+              <label className="mb-1 block text-xs text-slate-400">Lý do hoàn tiền</label>
+              <input className="input" value={refundModal.reason} onChange={(e) => setRefundModal({ ...refundModal, reason: e.target.value })} placeholder="vd: Khách yêu cầu hoàn tiền" />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="btn-secondary" onClick={() => setRefundModal(null)}>Đóng</button>
+              <button type="submit" className="btn-primary bg-purple-600 hover:bg-purple-500" disabled={busy}>Xác nhận hoàn tiền</button>
+            </div>
+          </form>
+        )}
+      </Modal>
     </div>
   );
 }

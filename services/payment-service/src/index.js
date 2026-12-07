@@ -1,14 +1,15 @@
 // PAYMENT SERVICE: gói Premium, đơn hàng, cổng thanh toán (giả lập / VNPay sandbox).
 // Database riêng: myt_payments
 const { env, http, db, bus } = require('@myt/common');
-const { Order, Subscription } = require('./models');
+const { Order, Plan, Subscription, seedPlans } = require('./models');
 const { router, admin } = require('./routes');
 
 const PORT = env.int('PAYMENT_SERVICE_PORT', env.int('PORT', 4005));
 
 async function main() {
   await db.connectMongo(db.mongoUri('myt_payments'));
-  await Promise.all([Order.init(), Subscription.init()]);
+  await Promise.all([Plan.init(), Order.init(), Subscription.init()]);
+  await seedPlans();
 
   // User bị xoá -> huỷ các đơn đang chờ (giữ lại đơn đã thanh toán để đối soát)
   await bus.subscribe('payment-service.users', ['user.deleted'], async ({ userId }) => {

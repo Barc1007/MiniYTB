@@ -1,6 +1,6 @@
 const express = require('express');
 const { http, auth, bus, env, db } = require('@myt/common');
-const { PLANS, Order, Subscription } = require('./models');
+const { Plan, Order, Subscription } = require('./models');
 const vnpay = require('./vnpay');
 
 const FRONTEND_URL = env.optional('FRONTEND_URL', 'http://localhost:5173');
@@ -37,6 +37,76 @@ async function markFailed(orderId, status, providerResponse) {
   return Order.findOneAndUpdate({ _id: orderId, status: 'pending' }, { $set: { status, providerResponse } }, { returnDocument: 'after' });
 }
 
+/** Hoàn tiền đơn đã thanh toán và trừ/thu hồi thời hạn Premium tương ứng. */
+async function markRefunded(orderId, reason = 'admin_refund') {
+  const order = await Order.findOneAndUpdate(
+    { _id: orderId, status: 'paid' },
+    { $set: { status: 'refunded', refundedAt: new Date(), refundReason: reason } },
+    { returnDocument: 'after' },
+  );
+  if (!order) return null;
+
+  const sub = await Subscription.findById(order.userId);
+  const now = new Date();
+  let newPlan = 'free';
+  let newExpiresAt = null;
+  if (sub?.expiresAt && sub.expiresAt > now) {
+    const remaining = new Date(sub.expiresAt.getTime() - (order.days || 0) * 24 * 3600 * 1000);
+    if (remaining > now) {
+      newPlan = 'premium';
+      newExpiresAt = remaining;
+      await Subscription.updateOne({ _id: order.userId }, { $set: { plan: 'premium', expiresAt: remaining } });
+    } else {
+      await Subscription.deleteOne({ _id: order.userId });
+    }
+  }
+
+  await bus.publish('payment.refunded', {
+    orderId: order._id.toString(),
+    userId: order.userId,
+    plan: newPlan,
+    expiresAt: newExpiresAt ? newExpiresAt.toISOString() : null,
+    reason,
+  });
+  console.log(`💸 Đơn ${order._id} đã hoàn tiền (${reason}), gói hiện tại: ${newPlan}`);
+  return order;
+}
+
+function parsePlanBody(body, { isCreate = false } = {}) {
+  const data = {};
+  if (isCreate) {
+    const id = String(body.id || '').trim().toLowerCase();
+    if (!/^[a-z0-9_-]{2,40}$/.test(id)) throw http.badRequest('Mã gói chỉ gồm chữ thường, số, _ hoặc - (2-40 ký tự)');
+    data._id = id;
+  }
+  if (body.name !== undefined || isCreate) {
+    const name = String(body.name || '').trim();
+    if (!name) throw http.badRequest('Tên gói không được để trống');
+    data.name = name;
+  }
+  if (body.amount !== undefined || isCreate) {
+    const amount = Number(body.amount);
+    if (!Number.isFinite(amount) || amount < 1000) throw http.badRequest('Giá gói tối thiểu 1.000 VND');
+    data.amount = Math.round(amount);
+  }
+  if (body.days !== undefined || isCreate) {
+    const days = Number(body.days);
+    if (!Number.isInteger(days) || days < 1) throw http.badRequest('Số ngày phải là số nguyên >= 1');
+    data.days = days;
+  }
+  if (body.features !== undefined) {
+    const list = Array.isArray(body.features) ? body.features : String(body.features).split('\n');
+    data.features = list.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (body.badge !== undefined) data.badge = String(body.badge || '').trim();
+  if (body.isActive !== undefined) data.isActive = Boolean(body.isActive);
+  if (body.sortOrder !== undefined) {
+    const sortOrder = Number(body.sortOrder);
+    if (Number.isFinite(sortOrder)) data.sortOrder = sortOrder;
+  }
+  return data;
+}
+
 async function loadOwnOrder(req) {
   if (!mongoose.isValidObjectId(req.params.id)) throw http.notFound('Không tìm thấy đơn hàng');
   const order = await Order.findById(req.params.id);
@@ -46,10 +116,11 @@ async function loadOwnOrder(req) {
 
 const router = express.Router();
 
-router.get('/plans', (req, res) => {
+router.get('/plans', async (req, res) => {
+  const plans = await Plan.find({ isActive: true }).sort({ sortOrder: 1, amount: 1 });
   res.json({
     success: true,
-    data: { plans: PLANS, providers: { mock: MOCK_ENABLED, vnpay: vnpay.isConfigured() } },
+    data: { plans: plans.map((p) => p.toClient()), providers: { mock: MOCK_ENABLED, vnpay: vnpay.isConfigured() } },
   });
 });
 
@@ -66,21 +137,21 @@ router.get('/mine', auth.requireAuth, async (req, res) => {
 
 router.post('/checkout', auth.requireAuth, async (req, res) => {
   const { planId, provider = 'mock' } = req.body || {};
-  const plan = PLANS.find((p) => p.id === planId);
-  if (!plan) throw http.badRequest('Gói không hợp lệ');
+  const plan = await Plan.findOne({ _id: String(planId || ''), isActive: true });
+  if (!plan) throw http.badRequest('Gói không hợp lệ hoặc đang tạm ngưng');
   if (provider === 'mock' && !MOCK_ENABLED) throw http.badRequest('Cổng giả lập đã tắt');
   if (provider === 'vnpay' && !vnpay.isConfigured()) throw http.badRequest('Chưa cấu hình VNPay (VNPAY_TMN_CODE, VNPAY_HASH_SECRET)');
   if (!['mock', 'vnpay'].includes(provider)) throw http.badRequest('Cổng thanh toán không hợp lệ');
 
   const order = await Order.create({
     userId: req.user.id, userName: req.user.name,
-    planId: plan.id, planName: plan.name, amount: plan.amount, currency: plan.currency, days: plan.days, provider,
+    planId: plan._id, planName: plan.name, amount: plan.amount, currency: plan.currency, days: plan.days, provider,
   });
 
   const paymentUrl = provider === 'vnpay'
     ? vnpay.buildPaymentUrl({
       orderId: order._id.toString(), amount: order.amount,
-      orderInfo: `Thanh toan ${plan.id} don ${order._id}`, ipAddr: req.clientIp?.replace('::ffff:', ''),
+      orderInfo: `Thanh toan ${plan._id} don ${order._id}`, ipAddr: req.clientIp?.replace('::ffff:', ''),
     })
     : `${FRONTEND_URL}/payment/mock/${order._id}`;
 
@@ -177,4 +248,47 @@ admin.get('/', async (req, res) => {
   });
 });
 
-module.exports = { router, admin, markPaid };
+admin.get('/plans', async (req, res) => {
+  const plans = await Plan.find().sort({ sortOrder: 1, amount: 1 });
+  res.json({ success: true, data: { items: plans.map((p) => p.toClient()) } });
+});
+
+admin.post('/plans', async (req, res) => {
+  const data = parsePlanBody(req.body || {}, { isCreate: true });
+  if (await Plan.exists({ _id: data._id })) throw http.conflict('Mã gói đã tồn tại');
+  const plan = await Plan.create(data);
+  res.status(201).json({ success: true, data: { plan: plan.toClient() } });
+});
+
+admin.put('/plans/:id', async (req, res) => {
+  const data = parsePlanBody(req.body || {});
+  const plan = await Plan.findByIdAndUpdate(req.params.id, { $set: data }, { returnDocument: 'after', runValidators: true });
+  if (!plan) throw http.notFound('Không tìm thấy gói');
+  res.json({ success: true, data: { plan: plan.toClient() } });
+});
+
+admin.delete('/plans/:id', async (req, res) => {
+  const plan = await Plan.findByIdAndDelete(req.params.id);
+  if (!plan) throw http.notFound('Không tìm thấy gói');
+  res.json({ success: true, data: { id: plan._id } });
+});
+
+admin.post('/orders/:id/refund', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) throw http.notFound('Không tìm thấy đơn hàng');
+  const existing = await Order.findById(req.params.id);
+  if (!existing) throw http.notFound('Không tìm thấy đơn hàng');
+  if (existing.status !== 'paid') throw http.conflict(`Chỉ hoàn tiền được đơn đã thanh toán (hiện tại: ${existing.status})`);
+  const reason = String(req.body?.reason || '').trim() || 'admin_refund';
+  const order = await markRefunded(existing._id, reason);
+  res.json({ success: true, data: { order: (order || existing).toClient() } });
+});
+
+admin.post('/subscriptions/:userId/revoke', async (req, res) => {
+  const { userId } = req.params;
+  const reason = String(req.body?.reason || '').trim() || 'admin_revoked';
+  await Subscription.deleteOne({ _id: userId });
+  await bus.publish('payment.refunded', { userId, plan: 'free', expiresAt: null, reason });
+  res.json({ success: true, data: { userId, plan: 'free' } });
+});
+
+module.exports = { router, admin, markPaid, markRefunded };

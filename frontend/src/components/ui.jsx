@@ -107,6 +107,7 @@ const STATUS_STYLES = {
   private: ['Riêng tư', 'bg-slate-500/20 text-slate-300'],
   paid: ['Đã thanh toán', 'bg-emerald-500/20 text-emerald-300'],
   cancelled: ['Đã huỷ', 'bg-slate-500/20 text-slate-300'],
+  refunded: ['Đã hoàn tiền', 'bg-purple-500/20 text-purple-300'],
 };
 
 export function StatusBadge({ status, children }) {

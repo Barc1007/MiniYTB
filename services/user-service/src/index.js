@@ -22,13 +22,17 @@ async function main() {
   await User.init(); // tạo index
   await seedAdmin();
 
-  // Thanh toán thành công -> nâng cấp gói (payment-service là nguồn dữ liệu gốc của ngày hết hạn)
-  await bus.subscribe('user-service.payments', ['payment.succeeded'], async ({ userId, plan, expiresAt }) => {
-    const user = await User.findByIdAndUpdate(userId, { plan: { type: plan, expiresAt } }, { returnDocument: 'after' });
-    if (user) {
-      console.log(`💎 ${user.email} đã nâng cấp ${plan} đến ${expiresAt}`);
-      sendPremiumEmail(user, expiresAt).catch((e) => console.warn('Gửi email premium lỗi:', e.message));
+  // Thanh toán thành công hoặc hoàn tiền/thu hồi -> cập nhật gói (payment-service là nguồn dữ liệu gốc)
+  await bus.subscribe('user-service.payments', ['payment.succeeded', 'payment.refunded'], async ({ userId, plan, expiresAt }, type) => {
+    const nextPlan = { type: plan || 'free', expiresAt: expiresAt || null };
+    const user = await User.findByIdAndUpdate(userId, { plan: nextPlan }, { returnDocument: 'after' });
+    if (!user) return;
+    if (type === 'payment.refunded') {
+      console.log(`💸 ${user.email} cập nhật gói sau hoàn tiền/thu hồi: ${nextPlan.type}`);
+      return;
     }
+    console.log(`💎 ${user.email} đã nâng cấp ${nextPlan.type} đến ${expiresAt}`);
+    sendPremiumEmail(user, expiresAt).catch((e) => console.warn('Gửi email premium lỗi:', e.message));
   });
   bus.connect();
 
